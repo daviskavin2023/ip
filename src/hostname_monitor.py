@@ -1,3 +1,4 @@
+# 3049 自动发布链路验证用注释（逻辑无改动）
 import os
 import json
 import time
