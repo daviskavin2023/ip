@@ -1,5 +1,9 @@
 # 3040-穿透优选-tunnel 版本与变更日志
 
+## v0.1.7 (2026-10-17) — 自动发布链路验证
+
+- 3040 现在 Mac 推送 → GitHub → webhook → CT115 deploy3040.py → CT160 自动发布(三方对照/备份/验证/失败还原)。本次只改版本记录，用来验证链路。
+
 ## v0.1.6 (2026-10-17) — 线上修复回写 Git（为自动发布做基线）
 
 - 把 2026-09-30/10-01 直接改在 CT160 线上、一直没入库的内容回写进仓库：`src/daemon.py`、`src/hostname_monitor.py`、`src/rollout_manager.py`（接入全局兜底熔断，失败阈值 2→3）、新增 `src/failover.py`、`tunnel-optimizer.service`（补 `EnvironmentFile`）。
