@@ -5,6 +5,7 @@ import time
 import logging
 import subprocess
 from cf_client import CloudflareClient, test_ip_https
+import failover
 
 logging.basicConfig(
     level=logging.INFO,
@@ -558,6 +559,10 @@ def run():
 
     while True:
         try:
+            if failover.is_failover_active():
+                logging.warning("全局兜底生效中（优选全失效，域名已切回直连），rollout_manager 暂停重新优选")
+                time.sleep(60)
+                continue
             panel_hostnames = fetch_panel_hostnames()
             state = load_state()
             managed = state.setdefault("managed", {})

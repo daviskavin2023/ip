@@ -3,6 +3,7 @@ import json
 import time
 import logging
 from cf_client import CloudflareClient, test_ip_https
+import failover
 
 logging.basicConfig(
     level=logging.INFO,
@@ -18,7 +19,7 @@ CF_ZONE_ID = os.environ["CF_ZONE_ID"]
 STATE_FILE = os.getenv("MANAGED_HOSTNAMES_FILE", "/opt/3040-tunnel/managed_hostnames.json")
 ACTIVE_STATE_FILE = os.getenv("CF_STATE_FILE", "/opt/3040-tunnel/state.json")
 CHECK_INTERVAL = int(os.getenv("HOSTNAME_CHECK_INTERVAL", "300"))
-FAILURE_THRESHOLD = int(os.getenv("HOSTNAME_FAILURE_THRESHOLD", "2"))
+FAILURE_THRESHOLD = int(os.getenv("HOSTNAME_FAILURE_THRESHOLD", "3"))
 
 
 def get_active_ips():
@@ -47,20 +48,19 @@ def save_state(state):
 
 def check_hostname(hostname, ips):
     """
-    A converted hostname must serve valid HTTP responses on EVERY currently active
-    optimized IP — not just one of them. Real clients round-robin across
-    all of the active A records, so a hostname that's fine on 4 IPs but
-    broken on the 5th still causes real partial-outage traffic.
-
-    Valid HTTP codes indicating traffic reached origin server through Anycast edge:
-    2xx, 3xx (Redirects e.g. login pages like Joplin, HA), 401 (Auth required), 404 (Root not mapped).
-    Failure codes: 0 (Timeout/Connect fail), 403 (SaaS inactive/blocked), 5xx (Gateway error).
+    判定规则（2026-10-01 修订）：单个优选 IP 抖动不再触发回滚。
+    只有"能通的 IP 不足一半"才算该域名本轮失败——客户端会在多条 A 记录间轮询/重试，
+    少数 IP 异常时整体仍可用，daemon 会自行替换坏 IP。
+    返回 (ok, bad_ips)。
     """
+    bad = []
     for ip in ips:
         code, _, _ = test_ip_https(hostname, ip, timeout_sec=4.0)
-        if code not in (200, 204, 301, 302, 307, 308, 401, 404):
-            return False, ip
-    return True, None
+        if code not in failover.VALID_CODES:
+            bad.append(ip)
+    need_ok = (len(ips) + 1) // 2
+    ok = (len(ips) - len(bad)) >= need_ok
+    return ok, (bad[0] if bad else None), bad
 
 
 def run_monitor():
@@ -83,7 +83,9 @@ def run_monitor():
                 continue
             checked += 1
 
-            ok, bad_ip = check_hostname(hostname, active_ips)
+            ok, bad_ip, bad_all = check_hostname(hostname, active_ips)
+            if ok and bad_all:
+                logging.info(f"{hostname}: 部分优选IP异常 {bad_all}，多数仍可用，不回滚（由 daemon 负责替换坏IP）")
             if ok:
                 if info.get("consecutive_fails", 0) > 0:
                     logging.info(f"{hostname}: 恢复正常，清零失败计数")
@@ -95,6 +97,12 @@ def run_monitor():
             logging.warning(f"{hostname}: 在优选IP {bad_ip} 上探测失败（连续 {info['consecutive_fails']}/{FAILURE_THRESHOLD} 次）")
 
             if info["consecutive_fails"] >= FAILURE_THRESHOLD:
+                # 兜底前置检查：直连也不通时，回滚只会更糟，保留优选并告警
+                if failover.is_failover_active():
+                    continue
+                if not failover.direct_ok():
+                    failover.notify_throttled("direct_down", f"{hostname} 等域名优选连续失败，但直连也不通，未回滚，请人工处理")
+                    continue
                 original = info.get("original_cname")
                 if not original:
                     logging.critical(f"{hostname}: 连续失败达到阈值，但没有记录 original_cname，无法自动回滚！需要人工立刻介入")

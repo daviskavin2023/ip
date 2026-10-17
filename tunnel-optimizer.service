@@ -10,6 +10,7 @@ ExecStart=/usr/bin/python3 /opt/3040-tunnel/daemon.py
 Restart=always
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/opt/3040-tunnel/.env
 
 [Install]
 WantedBy=multi-user.target

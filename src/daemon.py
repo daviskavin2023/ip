@@ -5,7 +5,9 @@ import json
 import logging
 from cf_client import test_ip_https
 from aliyun_client import AliyunDnsClient
-from rollback import rollback
+from rollback import rollback  # 保留导入（仅 bgy 单域名回滚，兜底改由 failover 处理）
+import failover
+from cf_client import CloudflareClient
 from web_ui import start_server_thread
 from build_pool import verify_stable
 
@@ -369,18 +371,34 @@ def run_daemon():
                 "record_id": rec["record_id"]
             })
 
-        # 3. Check circuit breaker
+        # 3. 全局兜底熔断（见 failover.py）：优选 IP 全部失效 → 先验直连，直连可用才把所有已优选域名切回直连
+        healthy_n = sum(1 for r in probe_results if r["status"] == "HEALTHY")
+        failover.report_preferred_health(healthy_n, len(probe_results))
         if all_failed and len(active_records) > 0:
-            logging.critical("CIRCUIT BREAKER: ALL active IPs failed! Rolling back to official Tunnel CNAME!")
-            try:
-                rollback()  # shared with src/rollback.py — single source of truth, see its own atomicity note
-                state["status"] = "CIRCUIT_BREAKER_TRIGGERED"
-                save_state(state)
-                write_live_status(state, probe_results)
-                time.sleep(300)
-                continue
-            except Exception as e:
-                logging.error(f"Circuit breaker rollback failed: {e}")
+            state["all_failed_rounds"] = state.get("all_failed_rounds", 0) + 1
+            state_modified = True
+            logging.error(f"优选 IP 全部失败，连续第 {state['all_failed_rounds']}/{failover.ALL_FAIL_ROUNDS} 轮")
+            last_refused = state.get("failover_refused_at", 0)
+            if (state["all_failed_rounds"] >= failover.ALL_FAIL_ROUNDS
+                    and not failover.is_failover_active() and now - last_refused >= 600):
+                try:
+                    result = failover.trigger_failover(
+                        CloudflareClient(os.environ["CF_API_TOKEN"], os.environ["CF_ZONE_ID"]),
+                        f"{state['all_failed_rounds']} 轮探测 {TEST_DOMAIN} 在全部优选 IP 上失败")
+                    if result == "switched":
+                        state["status"] = "CIRCUIT_BREAKER_TRIGGERED"
+                        save_state(state)
+                        write_live_status(state, probe_results)
+                        time.sleep(CHECK_INTERVAL)
+                        continue
+                    if result == "refused_direct_down":
+                        state["failover_refused_at"] = now
+                except Exception as e:
+                    logging.error(f"全局兜底执行异常: {e}")
+        else:
+            if state.get("all_failed_rounds"):
+                state["all_failed_rounds"] = 0
+                state_modified = True
 
         if state_modified:
             save_state(state)
