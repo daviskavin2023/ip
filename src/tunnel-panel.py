@@ -34,9 +34,25 @@ def acc(): return CONFIG.get('CF_ACCOUNT_ID','')
 def tunnels(): return api(f'/accounts/{acc()}/cfd_tunnel?is_deleted=false&per_page=200') if acc() else {'success':False,'errors':[{'message':'CF_ACCOUNT_ID not configured'}]}
 def tcfg(tid): return api(f'/accounts/{acc()}/cfd_tunnel/{tid}/configurations')
 def update(tid,config): return api(f'/accounts/{acc()}/cfd_tunnel/{tid}/configurations','PUT',{'config':config})
-def check(svc):
+def _opt_ip():
+ try:
+  with urllib.request.urlopen('http://127.0.0.1:3040/api/status',timeout=2) as r:
+   nodes=(json.loads(r.read().decode()).get('active_nodes') or [])
+   for n in nodes:
+    if n.get('status')=='HEALTHY' and n.get('ip'): return n['ip']
+   return nodes[0]['ip'] if nodes and nodes[0].get('ip') else None
+ except: return None
+def check(svc, host=''):
  if not svc or not (svc.startswith('http://') or svc.startswith('https://')): return {'checked':False,'note':'非 HTTP'}
  st=time.time()
+ if host and urlparse(svc).hostname in ('127.0.0.1', 'localhost'):
+  ip=_opt_ip()
+  cmd=['curl','-4','-skS','-o','/dev/null','-w','%{http_code}','--max-time','4']+(['--resolve',f'{host}:443:{ip}'] if ip else [])+[f'https://{host}/']
+  p=subprocess.run(cmd,text=True,capture_output=True,timeout=6)
+  ms=int((time.time()-st)*1000)
+  code=int(p.stdout.strip()) if p.stdout.strip().isdigit() else 0
+  if p.returncode==0 and 0<code<500: return {'checked':True,'ok':True,'status':code,'ms':ms}
+  return {'checked':True,'ok':False,'ms':ms,'error':(f'HTTP {code}' if code else (p.stderr.strip() or 'unreachable'))}
  try:
   ctx=ssl._create_unverified_context() if svc.startswith('https://') else None
   req=urllib.request.Request(svc); req.add_header('User-Agent','tunnel-panel/1.0')
@@ -53,7 +69,7 @@ def rows(with_health):
   conf=((c.get('result') or {}).get('config') or {})
   for it in conf.get('ingress') or []:
    h=it.get('hostname',''); svc=it.get('service',''); path=it.get('path','')
-   if h: out.append({'tunnel_id':t.get('id'),'tunnel':t.get('name'),'tunnelStatus':t.get('status'),'hostname':h,'path':path,'service':svc,'health':check(svc) if with_health else {'checked':False,'note':'等待巡检'}})
+   if h: out.append({'tunnel_id':t.get('id'),'tunnel':t.get('name'),'tunnelStatus':t.get('status'),'hostname':h,'path':path,'service':svc,'health':check(svc, h) if with_health else {'checked':False,'note':'等待巡检'}})
  return {'success':True,'checked_at':time.strftime('%F %T'),'checked_ts':int(time.time()),'running':False,'result':out}
 def notify_3040_sync():
  def _call():
